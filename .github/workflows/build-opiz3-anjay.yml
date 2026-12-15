@@ -83,6 +83,19 @@ jobs:
             echo "Folder custom-ipks/ kosong atau belum dibuat, lanjut build normal."
           fi
 
+      - name: Inject Custom Overlay (overlay/ -> openwrt/files/)
+        run: |
+          if [ -d "overlay" ]; then
+            mkdir -p openwrt/files
+            cp -af overlay/. openwrt/files/
+            find openwrt/files -type f -name "*.sh" -exec sed -i 's/\r$//' {} + -exec chmod +x {} +
+            chmod +x openwrt/files/usr/bin/* openwrt/files/usr/libexec/* openwrt/files/usr/libexec/rpcd/* openwrt/files/etc/rc.local 2>/dev/null || true
+            echo "Custom overlay injected into openwrt/files/:"
+            find openwrt/files -maxdepth 4
+          else
+            echo "Folder overlay/ belum dibuat, lanjut build normal."
+          fi
+
       - name: Configure Target (OPIZ3 Ramping + CAKE + BBR + FM350 + HAT + PHP8)
         working-directory: openwrt
         run: |
@@ -183,13 +196,13 @@ jobs:
 
       - name: Generate Release Tag
         id: rel
-        run: echo "tag=opiz3${{ github.event.inputs.localversion }}-$(date +'%Y%m%d-%H%M')" >> "$GITHUB_OUTPUT"
+        run: echo "tag=OPIZ3-WRT_$(date +'%Y%m%d')" >> "$GITHUB_OUTPUT"
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.rel.outputs.tag }}
-          name: "OpenWrt OPIZ3 (${{ github.event.inputs.openwrt_branch }} | Kernel${{ github.event.inputs.localversion }})"
+          name: "${{ steps.rel.outputs.tag }}"
           body: |
             Auto-build OpenWrt OPIZ3 (`${{ github.event.inputs.openwrt_branch }}`, kernel `${{ github.event.inputs.localversion }}`).
             Includes: SQM CAKE, BBR, IRQBalance, FM350-GL drivers, OPIZ3 HAT (USB/I2C/SPI/GPIO), Tailscale, AdGuardHome, PHP8, ttyd, Proton2025/Footstrap/Argon themes.
