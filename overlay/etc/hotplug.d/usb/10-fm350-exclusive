@@ -1,0 +1,109 @@
+#!/bin/sh
+# =============================================================================
+# OpenWrt OPIZ3xFM350 Exclusive USB Hotplug Handler
+# Target : Fibocom FM350-GL (0e8d:7127 RNDIS+AT / 0e8d:7126) ONLY
+# Ignores: 0e8d:7101 (assert/crash) & 0e8d:2000 (MT65xx Preloader)
+# =============================================================================
+
+TAG="fm350-hotplug"
+LOCK_FILE="/tmp/fm350_hotplug.lock"
+STATUS_FILE="/tmp/fm350_usb_ready"
+
+# Match only top-level USB device events (exclude interface paths containing ':')
+case "$DEVPATH" in
+    *:*) exit 0 ;;
+esac
+
+VID=$(echo "$PRODUCT" | cut -d'/' -f1)
+PID=$(echo "$PRODUCT" | cut -d'/' -f2)
+
+# Strictly handle Fibocom FM350-GL VID (e8d / 0e8d)
+case "$VID" in
+    e8d|0e8d) ;;
+    *) exit 0 ;;
+esac
+
+# Explicitly ignore crash/assert (7101) and MediaTek Preloader (2000) modes
+case "$PID" in
+    7101|2000)
+        if [ "$ACTION" = "add" ]; then
+            logger -t "$TAG" "Modem in recovery/preloader mode (0e8d:$PID); waiting silently without touching atc."
+            rm -f "$STATUS_FILE"
+        fi
+        exit 0
+        ;;
+    7127|7126) ;;
+    *) exit 0 ;;
+esac
+
+if [ "$ACTION" = "remove" ]; then
+    rm -f "$STATUS_FILE"
+    logger -t "$TAG" "FM350-GL (0e8d:$PID) detached."
+    exit 0
+fi
+
+[ "$ACTION" = "add" ] || exit 0
+
+# Disable USB autosuspend on FM350-GL device and its parent root hub immediately
+disable_usb_pm() {
+    local dev_sys="/sys${DEVPATH}"
+    local hub_sys="$(dirname "$dev_sys")"
+    for p in "$dev_sys" "$hub_sys"; do
+        [ -w "$p/power/control" ] && echo "on" > "$p/power/control" 2>/dev/null
+        [ -w "$p/power/autosuspend" ] && echo "-1" > "$p/power/autosuspend" 2>/dev/null
+        [ -w "$p/power/autosuspend_delay_ms" ] && echo "-1" > "$p/power/autosuspend_delay_ms" 2>/dev/null
+    done
+}
+
+disable_usb_pm
+
+# Background safe initialization (non-blocking for hotplugd, lock-protected)
+(
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || exit 0
+
+    logger -t "$TAG" "FM350-GL detected (0e8d:$PID at $DEVPATH). Initializing exclusive stack..."
+
+    # 1. Wait for option1 usb-serial driver and bind VID:PID if needed
+    i=0
+    while [ ! -e /sys/bus/usb-serial/drivers/option1/new_id ] && [ "$i" -lt 20 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+
+    if [ -e /sys/bus/usb-serial/drivers/option1/new_id ]; then
+        grep -q "0e8d $PID" /sys/bus/usb-serial/drivers/option1/new_id 2>/dev/null || \
+            echo "0e8d $PID" > /sys/bus/usb-serial/drivers/option1/new_id 2>/dev/null
+    fi
+
+    # 2. Wait for /dev/ttyUSB4 and eth1 to appear (up to 15s)
+    i=0
+    while [ ! -c /dev/ttyUSB4 ] && [ "$i" -lt 15 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+
+    # 3. Re-apply USB PM off & dynamic IRQ pinning so FM350-GL stays on CPU2
+    disable_usb_pm
+    [ -x /usr/bin/opiz3-irq-pin.sh ] && /usr/bin/opiz3-irq-pin.sh >/dev/null 2>&1
+
+    if [ ! -c /dev/ttyUSB4 ]; then
+        logger -t "$TAG" "Warning: /dev/ttyUSB4 did not appear after 15s."
+        exit 1
+    fi
+
+    # 4. SIM boot stabilization delay (prevents immediate 'SIM busy' teardown in atc.sh)
+    echo "0e8d:$PID" > "$STATUS_FILE"
+    sleep 5
+
+    # 5. Bring up 'atc' interface only if not already up or pending
+    if [ "$(uci -q get network.atc.disabled)" != "1" ]; then
+        IF_STATUS=$(ifstatus atc 2>/dev/null)
+        if ! echo "$IF_STATUS" | grep -qE '"up": true|"pending": true'; then
+            logger -t "$TAG" "Bringing up interface atc..."
+            ifup atc >/dev/null 2>&1
+        fi
+    fi
+) &
+
+exit 0

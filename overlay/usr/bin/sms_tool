@@ -1,0 +1,104 @@
+#!/bin/sh
+# =============================================================================
+# Unified AT Port Gatekeeper Wrapper for Fibocom FM350-GL (/usr/bin/sms_tool)
+# 1. Blocks accidental AT writes to MediaTek debug/META ports (/dev/ttyUSB0..3)
+#    which crash FM350-GL firmware into 0e8d:7101 / 0e8d:2000 Preloader.
+# 2. Serializes all AT access across 3ginfo-lite, modemband, sms-manager,
+#    atcommands, watchdog, and CLI via flock + safe SIGSTOP/SIGCONT of atc.sh.
+# =============================================================================
+
+REAL_BIN="/usr/bin/sms_tool.real"
+LOCK_FILE="/var/lock/fm350_at.lock"
+
+[ -x "$REAL_BIN" ] || exit 127
+
+# Parse -d <device> argument to enforce FM350-GL safety guard
+TARGET_DEV=""
+NEXT_IS_DEV=0
+for arg in "$@"; do
+    if [ "$NEXT_IS_DEV" -eq 1 ]; then
+        TARGET_DEV="$arg"
+        NEXT_IS_DEV=0
+        break
+    fi
+    case "$arg" in
+        -d) NEXT_IS_DEV=1 ;;
+        -d*) TARGET_DEV="${arg#-d}"; break ;;
+    esac
+done
+
+# Guard against dangerous MediaTek debug ports on FM350-GL (0e8d:7127 / 7126)
+case "$TARGET_DEV" in
+    /dev/ttyUSB0|/dev/ttyUSB1|/dev/ttyUSB2|/dev/ttyUSB3)
+        logger -t fm350-at-guard "BLOCKED unsafe sms_tool call to $TARGET_DEV (MediaTek debug port — use /dev/ttyUSB4 only!)"
+        echo "ERROR: Access to $TARGET_DEV is blocked on OPIZ3xFM350 (causes FM350-GL firmware crash). Use /dev/ttyUSB4." >&2
+        exit 1
+        ;;
+esac
+
+# Fail fast if target serial device does not exist (e.g. modem rebooting)
+if [ -n "$TARGET_DEV" ] && [ ! -c "$TARGET_DEV" ]; then
+    exit 1
+fi
+
+# Acquire global AT mutex (BusyBox-compatible bounded retry, ~10s max wait)
+exec 9>"$LOCK_FILE"
+LOCK_TRIES=0
+while ! flock -n 9; do
+    LOCK_TRIES=$((LOCK_TRIES + 1))
+    if [ "$LOCK_TRIES" -ge 40 ]; then
+        logger -t fm350-at-guard "Timeout waiting for AT lock on $TARGET_DEV"
+        exit 1
+    fi
+    usleep 250000 2>/dev/null || sleep 1
+done
+
+# Wait briefly if atc.sh child gcom is actively talking to the serial port
+if [ -z "$TARGET_DEV" ] || [ "$TARGET_DEV" = "/dev/ttyUSB4" ]; then
+    GCOM_WAIT=0
+    while ps w | grep -q '[g]com -d /dev/ttyUSB4' && [ "$GCOM_WAIT" -lt 20 ]; do
+        GCOM_WAIT=$((GCOM_WAIT + 1))
+        usleep 250000 2>/dev/null || sleep 1
+    done
+fi
+
+# Pause atc.sh URC loop only when accessing the active AT device
+ATC_PIDS=""
+if [ -z "$TARGET_DEV" ] || [ "$TARGET_DEV" = "/dev/ttyUSB4" ]; then
+    ATC_PIDS=$(ps w | awk '/atc\.sh atc setup/ && !/awk/ {print $1}')
+fi
+
+resume_atc() {
+    if [ -n "$ATC_PIDS" ]; then
+        for p in $ATC_PIDS; do
+            kill -CONT "$p" 2>/dev/null
+        done
+    fi
+}
+trap resume_atc EXIT INT TERM
+
+if [ -n "$ATC_PIDS" ]; then
+    for p in $ATC_PIDS; do
+        kill -STOP "$p" 2>/dev/null
+    done
+fi
+
+# Determine safe execution timeout (prevent sms_tool.real from ever deadlocking AT lock or atc.sh)
+CMD_TIMEOUT=12
+for arg in "$@"; do
+    case "$arg" in
+        ussd) CMD_TIMEOUT=18 ;;
+    esac
+done
+
+if command -v timeout >/dev/null 2>&1; then
+    timeout -s KILL "$CMD_TIMEOUT" "$REAL_BIN" "$@"
+    RC=$?
+else
+    "$REAL_BIN" "$@"
+    RC=$?
+fi
+
+resume_atc
+trap - EXIT INT TERM
+exit $RC

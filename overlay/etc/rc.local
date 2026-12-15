@@ -1,0 +1,17 @@
+# OpenWrt OPIZ3xFM350 Exclusive Edition Startup Script
+
+# 1. Ensure option1 USB serial driver recognizes Fibocom FM350-GL on cold boot
+if [ -e /sys/bus/usb-serial/drivers/option1/new_id ]; then
+    grep -q "0e8d 7127" /sys/bus/usb-serial/drivers/option1/new_id 2>/dev/null || \
+        echo "0e8d 7127" > /sys/bus/usb-serial/drivers/option1/new_id 2>/dev/null
+    grep -q "0e8d 7126" /sys/bus/usb-serial/drivers/option1/new_id 2>/dev/null || \
+        echo "0e8d 7126" > /sys/bus/usb-serial/drivers/option1/new_id 2>/dev/null
+fi
+
+# 2. Apply Dynamic Hardware-Aware IRQ Pinning & USB Power Hardening
+if [ -x /usr/bin/opiz3-irq-pin.sh ]; then
+    /usr/bin/opiz3-irq-pin.sh
+    (sleep 15; /usr/bin/opiz3-irq-pin.sh) &
+fi
+
+exit 0
