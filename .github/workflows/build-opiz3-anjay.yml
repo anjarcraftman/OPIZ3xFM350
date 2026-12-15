@@ -1,0 +1,196 @@
+name: Build OpenWrt 24.10-SNAPSHOT OPIZ3
+
+on:
+  workflow_dispatch:
+    inputs:
+      localversion:
+        description: 'Suffix nama kernel (contoh: -anjay)'
+        required: true
+        default: '-anjay'
+      openwrt_branch:
+        description: 'Branch OpenWrt (openwrt-24.10 = 24.10-SNAPSHOT, main = Snapshot)'
+        required: true
+        default: 'openwrt-24.10'
+
+permissions:
+  contents: write
+
+jobs:
+  build-opiz3:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository (ambil folder custom-ipks jika ada)
+        uses: actions/checkout@v4
+
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget ccache
+
+      - name: Clone OpenWrt Source
+        run: |
+          git clone --depth 1 -b ${{ github.event.inputs.openwrt_branch }} https://github.com/openwrt/openwrt.git openwrt
+
+      - name: Restore Build Cache (dl & ccache)
+        uses: actions/cache@v4
+        with:
+          path: |
+            openwrt/dl
+            openwrt/.ccache
+          key: openwrt-opiz3-${{ github.event.inputs.openwrt_branch }}-${{ hashFiles('.github/workflows/build-opiz3-anjay.yml') }}
+          restore-keys: |
+            openwrt-opiz3-${{ github.event.inputs.openwrt_branch }}-
+
+      - name: Update & Install Feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Add Custom LuCI Themes (Proton2025, Footstrap, Argon)
+        working-directory: openwrt
+        run: |
+          mkdir -p package/custom
+          git clone --depth 1 https://github.com/ChesterGoodiny/luci-theme-proton2025.git package/custom/luci-theme-proton2025
+          git clone --depth 1 https://github.com/VizzleTF/luci-theme-footstrap.git package/custom/luci-theme-footstrap
+          git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git package/custom/luci-theme-argon
+
+      - name: Inject Custom IPKs (dari folder custom-ipks/ ke openwrt/files/)
+        run: |
+          if [ -d "custom-ipks" ] && ls custom-ipks/*.ipk >/dev/null 2>&1; then
+            mkdir -p openwrt/files /tmp/ipk_extract
+            for ipk in custom-ipks/*.ipk; do
+              echo "Injecting: $ipk"
+              rm -rf /tmp/ipk_extract/*
+              tar -xzf "$ipk" -C /tmp/ipk_extract 2>/dev/null || ar x "$ipk" --output=/tmp/ipk_extract
+              if [ -f /tmp/ipk_extract/data.tar.gz ]; then
+                tar -xzf /tmp/ipk_extract/data.tar.gz -C openwrt/files/
+              elif [ -f /tmp/ipk_extract/data.tar.xz ]; then
+                tar -xJf /tmp/ipk_extract/data.tar.xz -C openwrt/files/
+              fi
+            done
+            rm -rf /tmp/ipk_extract
+            echo "Custom IPKs injected into openwrt/files/:"
+            find openwrt/files -maxdepth 3
+          else
+            echo "Folder custom-ipks/ kosong atau belum dibuat, lanjut build normal."
+          fi
+
+      - name: Configure Target (OPIZ3 Ramping + CAKE + BBR + FM350 + HAT + PHP8)
+        working-directory: openwrt
+        run: |
+          cat << 'EOF' > .config
+          CONFIG_TARGET_sunxi=y
+          CONFIG_TARGET_sunxi_cortexa53=y
+          CONFIG_TARGET_sunxi_cortexa53_DEVICE_xunlong_orangepi-zero3=y
+
+          # Custom Kernel Local Version, Rootfs Size (256MB lega untuk Tailscale+AdGuard+PHP8), & Build Cache
+          CONFIG_KERNEL_LOCALVERSION="${{ github.event.inputs.localversion }}"
+          CONFIG_TARGET_ROOTFS_PARTSIZE=256
+          CONFIG_CCACHE=y
+
+          # Gaming & Anti-Bufferbloat (SQM CAKE + BBR + IRQBalance)
+          CONFIG_PACKAGE_sqm-scripts=y
+          CONFIG_PACKAGE_luci-app-sqm=y
+          CONFIG_PACKAGE_kmod-sched-cake=y
+          CONFIG_PACKAGE_kmod-ifb=y
+          CONFIG_PACKAGE_kmod-tcp-bbr=y
+          CONFIG_PACKAGE_irqbalance=y
+
+          # LuCI & 3 Custom Themes
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-ssl=y
+          CONFIG_PACKAGE_luci-theme-proton2025=y
+          CONFIG_PACKAGE_luci-theme-footstrap=y
+          CONFIG_PACKAGE_luci-theme-argon=y
+
+          # Remote, DNS & Utilities
+          CONFIG_PACKAGE_tailscale=y
+          CONFIG_PACKAGE_adguardhome=y
+          CONFIG_PACKAGE_ttyd=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_openssh-sftp-server=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_nano=y
+          CONFIG_PACKAGE_htop=y
+
+          # PHP8 (untuk TinyFileManager UI Browser)
+          CONFIG_PACKAGE_php8=y
+          CONFIG_PACKAGE_php8-cgi=y
+          CONFIG_PACKAGE_php8-cli=y
+          CONFIG_PACKAGE_php8-fastcgi=y
+          CONFIG_PACKAGE_php8-fpm=y
+          CONFIG_PACKAGE_php8-mod-ctype=y
+          CONFIG_PACKAGE_php8-mod-fileinfo=y
+          CONFIG_PACKAGE_php8-mod-iconv=y
+          CONFIG_PACKAGE_php8-mod-mbstring=y
+          CONFIG_PACKAGE_php8-mod-session=y
+          CONFIG_PACKAGE_php8-mod-zip=y
+
+          # Orange Pi Zero 3 Expansion HAT (USB tambahan, I2C/OLED, SPI, GPIO)
+          CONFIG_PACKAGE_kmod-usb-ohci=y
+          CONFIG_PACKAGE_kmod-usb-ehci=y
+          CONFIG_PACKAGE_kmod-i2c-core=y
+          CONFIG_PACKAGE_i2c-tools=y
+          CONFIG_PACKAGE_kmod-spi-dev=y
+          CONFIG_PACKAGE_gpiod-tools=y
+          CONFIG_PACKAGE_kmod-gpio-button-hotplug=y
+
+          # Modem FM350-GL Support
+          CONFIG_PACKAGE_kmod-usb-serial-option=y
+          CONFIG_PACKAGE_kmod-usb-net-rndis=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
+          CONFIG_PACKAGE_usb-modeswitch=y
+          CONFIG_PACKAGE_sms-tool=y
+          EOF
+
+          # Mitigasi: set CONFIG_LOCALVERSION & jawab simbol (NEW) di linux-6.6.144
+          echo 'CONFIG_LOCALVERSION="${{ github.event.inputs.localversion }}"' >> target/linux/sunxi/config-6.6
+          echo '# CONFIG_REALTEK_PHY_HWMON is not set' >> target/linux/sunxi/config-6.6
+
+          make defconfig
+
+      - name: Download Sources
+        working-directory: openwrt
+        run: make download -j$(nproc)
+
+      - name: Compile Firmware & Kernel
+        working-directory: openwrt
+        run: |
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect Output Safely
+        run: |
+          mkdir -p out_firmware
+          find openwrt/bin/targets/sunxi/cortexa53 -maxdepth 2 -type f \( -name "*orangepi-zero3*" -o -name "kmod-sched-cake*" -o -name "kmod-ifb*" \) -exec cp -v {} out_firmware/ \;
+          ls -lh out_firmware/
+
+      - name: Upload Firmware Artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: openwrt-${{ github.event.inputs.openwrt_branch }}-opiz3${{ github.event.inputs.localversion }}
+          path: out_firmware/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Generate Release Tag
+        id: rel
+        run: echo "tag=opiz3${{ github.event.inputs.localversion }}-$(date +'%Y%m%d-%H%M')" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          name: "OpenWrt OPIZ3 (${{ github.event.inputs.openwrt_branch }} | Kernel${{ github.event.inputs.localversion }})"
+          body: |
+            Auto-build OpenWrt OPIZ3 (`${{ github.event.inputs.openwrt_branch }}`, kernel `${{ github.event.inputs.localversion }}`).
+            Includes: SQM CAKE, BBR, IRQBalance, FM350-GL drivers, OPIZ3 HAT (USB/I2C/SPI/GPIO), Tailscale, AdGuardHome, PHP8, ttyd, Proton2025/Footstrap/Argon themes.
+          files: out_firmware/*
