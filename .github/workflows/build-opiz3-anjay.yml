@@ -1,4 +1,4 @@
-name: Build OpenWrt 24.10-SNAPSHOT OPIZ3 (Kernel -anjay + Auto Release)
+name: Build OpenWrt 24.10-SNAPSHOT OPIZ3
 
 on:
   workflow_dispatch:
@@ -54,12 +54,11 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Add Custom LuCI Theme (Argon), Bandix-Plus & AIC8800D80 Driver
+      - name: Add Custom LuCI Theme (Argon) & AIC8800D80 Driver
         working-directory: openwrt
         run: |
           mkdir -p package/custom
           git clone --depth 1 https://github.com/jerrykuku/luci-theme-argon.git package/custom/luci-theme-argon
-          git clone --depth 1 https://github.com/timsaya/luci-app-bandix-plus.git package/custom/luci-app-bandix-plus
           git clone --depth 1 https://github.com/nickbash11/aic8800-usb_openwrt.git package/custom/aic8800-usb_openwrt
 
       - name: Inject Custom IPKs (dari folder custom-ipks/ atau packages/ ke openwrt/files/)
@@ -129,11 +128,12 @@ jobs:
           CONFIG_PACKAGE_kmod-tcp-bbr=y
           CONFIG_PACKAGE_irqbalance=y
 
-          # LuCI, Argon Theme & Bandix-Plus
+          # LuCI & Argon Theme (pakai OpenSSL agar tidak bentrok dengan wpad-openssl)
           CONFIG_PACKAGE_luci=y
-          CONFIG_PACKAGE_luci-ssl=y
+          # CONFIG_PACKAGE_luci-ssl is not set
+          # CONFIG_PACKAGE_libustream-mbedtls is not set
+          CONFIG_PACKAGE_luci-ssl-openssl=y
           CONFIG_PACKAGE_luci-theme-argon=y
-          CONFIG_PACKAGE_luci-app-bandix-plus=y
 
           # Remote, DNS & Utilities
           CONFIG_PACKAGE_tailscale=y
